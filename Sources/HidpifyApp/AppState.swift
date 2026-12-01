@@ -31,16 +31,42 @@ final class AppState: ObservableObject {
     /// - **Self-heal**: if HiDPI is configured but the agent went missing (e.g.
     ///   removed by an external `brew` operation), reinstall it so the daemon
     ///   comes back.
+    /// - **Restart after an upgrade**: when the stable binary was just replaced
+    ///   with a new version, restart the daemon so it actually runs the new
+    ///   code. Since v0.1.10 the daemon no longer restarts on every wake, so
+    ///   without this an upgraded install could keep running the old daemon
+    ///   indefinitely.
     private func maintainDaemonBinary() {
         if daemonInstalled {
+            let wasLoaded = agentLoaded
+            stableDaemonBinaryUpdated = false
             if let stable = ensureStableDaemonBinary(),
                 LaunchAgentInstaller.installedBinaryPath() != stable
+                    || (stableDaemonBinaryUpdated && wasLoaded)
             {
+                // `install` = bootout, wait for unload, bootstrap with retries:
+                // a clean restart onto `stable`.
                 try? LaunchAgentInstaller.install(binaryPath: stable)
                 refresh()
+                verifyDaemonCameUp()
             }
         } else if !config.targets.isEmpty, daemonBinaryPathForInstall() != nil {
             ensureDaemonRunning()
+        }
+    }
+
+    /// The first launch of a freshly copied, re-signed daemon binary can be
+    /// rejected by the system ("Launch Constraint Violation",
+    /// OS_REASON_CODESIGNING — seen once on 2026-12-01, not reproducible), and
+    /// launchd then *removes* the service, leaving the daemon dead with the
+    /// plist still in place. Check a moment later and bootstrap it again.
+    private func verifyDaemonCameUp() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self else { return }
+            if LaunchAgentInstaller.isInstalled(), !LaunchAgentInstaller.isLoaded() {
+                LaunchAgentInstaller.load()
+            }
+            self.refresh()
         }
     }
 
@@ -266,6 +292,9 @@ final class AppState: ObservableObject {
     /// Stable, app-owned location the daemon actually runs from. Kept in place
     /// across upgrades so both the LaunchAgent path and the binary's cdhash stay
     /// constant.
+    /// Set by `ensureStableDaemonBinary` when it actually replaced the binary.
+    private var stableDaemonBinaryUpdated = false
+
     private var stableDaemonBinaryPath: String {
         (NSHomeDirectory() as NSString)
             .appendingPathComponent("Library/Application Support/dev.irae.hidpify/hidpifyd")
@@ -294,6 +323,7 @@ final class AppState: ObservableObject {
             try fm.copyItem(atPath: bundled, toPath: dest)
             resignAdHoc(dest)
             try? Hidpify.version.write(toFile: versionStamp, atomically: true, encoding: .utf8)
+            stableDaemonBinaryUpdated = true
         } catch {
             return fm.isExecutableFile(atPath: dest) ? dest : nil
         }

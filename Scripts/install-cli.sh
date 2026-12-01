@@ -27,4 +27,14 @@ codesign --force -s - "$DEST"
 
 echo "==> installed $DEST (re-signed ad-hoc)"
 codesign -dv "$DEST" 2>&1 | grep -i "signature\|flags" | head -1 || true
+# Another `hidpify` (e.g. Homebrew's /opt/homebrew/bin/hidpify) can shadow this
+# one or be shadowed by it, so `hidpify --version` silently reports a different
+# install than the one just built. Point out every other copy on PATH.
+OTHERS="$(which -a hidpify 2>/dev/null | grep -vx "$DEST" | sort -u || true)"
+if [ -n "$OTHERS" ]; then
+    printf '    warning: other hidpify binaries are on your PATH:\n'
+    printf '      %s\n' $OTHERS
+    printf '    `hidpify` runs %s. Keep one install and remove the others.\n' "$(command -v hidpify)"
+fi
+
 echo "==> if the daemon is running, reload it:  launchctl kickstart -k gui/\$(id -u)/dev.irae.hidpify"

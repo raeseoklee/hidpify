@@ -62,6 +62,16 @@ case ":$PATH:" in
     *) printf '    note: %s is not on your PATH — add it to your shell profile.\n' "$PREFIX" ;;
 esac
 
+# Another `hidpify` (e.g. Homebrew's /opt/homebrew/bin/hidpify) can shadow this
+# one or be shadowed by it, so `hidpify --version` silently reports a different
+# install than the one just built. Point out every other copy on PATH.
+OTHERS="$(which -a hidpify 2>/dev/null | grep -vx "$PREFIX/hidpify" | sort -u || true)"
+if [ -n "$OTHERS" ]; then
+    printf '    warning: other hidpify binaries are on your PATH:\n'
+    printf '      %s\n' $OTHERS
+    printf '    `hidpify` runs %s. Keep one install and remove the others.\n' "$(command -v hidpify)"
+fi
+
 if [ "${WITH_AGENT:-}" = "1" ]; then
     info "installing LaunchAgent"
     "$PREFIX/hidpify" install-agent
