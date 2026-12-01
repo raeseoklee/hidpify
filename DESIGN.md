@@ -92,7 +92,7 @@ When `hiDPI = 1`, for each mode W×H the system enumerates both a HiDPI mode tha
 Notable details:
 
 - **Persist and reuse serialNum**: the same identity must be used when recreating the display so that macOS remembers the display's arrangement and resolution settings (FR-6).
-- **Handling sleep**: keeping the virtual display alive across sleep can cause wake failures or scrambled display arrangement, so the strategy is to detach on the sleep notification and reconnect with the same identity on wake (§4.6).
+- **Handling sleep**: the virtual display is kept across sleep; on wake the daemon waits for the display configuration to settle, checks the session, and rebuilds (via a fresh process) only if it is broken (§4.6, R2).
 - **Detecting virtual-ness**: can be determined via the `kCGDisplayIsVirtualDevice` key of `CoreDisplay_DisplayCreateInfoDictionary(displayID)`. The display name can also be read from that dictionary's `DisplayProductName` (this tool instead identifies its own displays by its self-issued vendorID, §4.3).
 - During introspection, CGS private functions for forcing mode changes (`CGSGetNumberOfDisplayModes`, `CGSConfigureDisplayMode`, etc.) were also identified — useful for directly specifying modes not shown in System Settings, but this tool doesn't need them since the public API (`CGConfigureDisplayWithDisplayMode`) is sufficient.
 
@@ -239,11 +239,13 @@ Purely event-driven (NFR-3):
 | Event | Source | Action |
 |---|---|---|
 | Display reconfiguration | `CGDisplayRegisterReconfigurationCallback` | Target physical display appears → reapply session / disappears → clean up virtual display |
-| Sleep entry | `NSWorkspace.screensDidSleepNotification` | Detach the virtual display (avoids wake failures/scrambled arrangement caused by keeping it alive during sleep) |
-| Wake | `NSWorkspace.screensDidWakeNotification` | Recreate with the same serialNum → reapply mirroring/mode |
+| Sleep entry | `NSWorkspace.screensDidSleepNotification` | Nothing — sessions are left intact (tearing down bounced the just-slept panel awake, v0.1.9) |
+| Wake | `NSWorkspace.screensDidWakeNotification` | Wait until reconfiguration callbacks have been quiet for 4s (at most 15s after the wake), then check that each virtual display is still in `CGGetOnlineDisplayList` and still mirrored by its physical display (stream: still healthy). All intact → do nothing. Anything broken → exit so launchd restarts a fresh process (R2). (v0.1.10) |
 | SIGTERM | signal handler | Clean up virtual display, then exit (stop mirroring → restore physical) |
 
 Reapplication is designed to be idempotent: read the current state and only change it if it differs from the target state. The reconfiguration callback also fires for changes it triggers itself, so a debounce (e.g. 1 second) plus an "applying" flag are used to block the loop.
+
+**Wake handling (v0.1.10).** v0.1.8 restarted the daemon unconditionally on every wake (R2). Each restart destroys and recreates the virtual display and mirror — two system-wide display configuration changes — right while DisplayLink is re-attaching its monitors after wake, and DisplayLink would lose them (observed: two DisplayLink monitors gone on every wake until DisplayLink Manager was relaunched; a TeamViewer-triggered wake that did *not* restart hidpify left them intact). So the wake path now (1) holds off any reapply and waits for the display configuration to go quiet (no reconfiguration callback for 4s, capped at 15s after the wake), then (2) runs a read-only health check (`SessionController.problems`) and restarts only when something actually needs rebuilding. The process remembers it has been through a wake: from then on, any later reapply that would have to (re)create a virtual display (e.g. the target monitor reconnects) also exits for a fresh process instead of trying in-process, so the v0.1.8 stale-connection fix still holds.
 
 ### 4.7 CLI Interface
 
@@ -280,7 +282,7 @@ A `CGVirtualDisplay` **only exists while the process that created it keeps the o
 | # | Risk | Likelihood | Mitigation |
 |---|---|---|---|
 | R1 | The private API (`CGVirtualDisplay*`) is changed/removed in a future macOS release | Medium | Runtime existence check (NFR-4). Since this API underlies Sidecar/AirPlay internally, abrupt removal is unlikely. If it is removed, re-dump the new signature with `Scripts/dump-private-api.swift` and follow along |
-| R2 | After sleep/wake, a long-running daemon's WindowServer/graphics connection goes stale — a virtual display it then creates never registers in `CGGetOnlineDisplayList`, so HiDPI doesn't recover | **(confirmed, fixed v0.1.8)** | On `screensDidWake` the daemon exits and launchd (KeepAlive) restarts it with a fresh connection, which reliably re-applies (a fresh process always works). Deliberately no teardown on sleep — its reconfiguration otherwise bounces the just-slept panel back awake (v0.1.9) |
+| R2 | After sleep/wake, a long-running daemon's WindowServer/graphics connection goes stale — a virtual display it then creates never registers in `CGGetOnlineDisplayList`, so HiDPI doesn't recover | **(confirmed, fixed v0.1.8, refined v0.1.10)** | A process that has been through a wake never creates virtual displays itself: when something needs rebuilding it exits and launchd (KeepAlive) restarts it with a fresh connection, which reliably re-applies (a fresh process always works). Since v0.1.10 it restarts only if the post-wake health check (after the display configuration settles) finds a broken session — an unconditional restart churned the display configuration and knocked DisplayLink monitors offline (§4.6). Deliberately no teardown on sleep — its reconfiguration otherwise bounces the just-slept panel back awake (v0.1.9) |
 | R3 | Mirroring mapping to a rotated physical display behaves unexpectedly | Medium | Top-priority item to verify in the M1 prototype. Fallback if it fails: create the virtual display in the primary orientation (1440×900), revert the physical display's rotation to 0, and solve arrangement on the virtual side instead |
 | R4 | macOS disturbs the arrangement/main-display setting when configuring the mirror set | Medium | Fix serialNum (FR-6) so the system remembers the setting. Use `.permanently` scope |
 | R5 | Increased GPU load from virtual display compositing | Low | A single 1800×2880 surface is negligible on an M4 Pro. Will measure only |

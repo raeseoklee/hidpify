@@ -350,6 +350,49 @@ public final class SessionController {
         }
     }
 
+    /// Read-only health check: lists why `reapply(configs:)` would need to
+    /// (re)create a virtual display right now — empty when every configured
+    /// target whose physical display is online already has a healthy session.
+    /// Used by the daemon after a wake (DESIGN.md §4.6, R2): a process that has
+    /// been through sleep can't reliably create virtual displays, so it only
+    /// restarts when there's actually something to rebuild, instead of
+    /// unconditionally tearing everything down and churning the display
+    /// configuration (which knocked DisplayLink monitors offline, v0.1.10).
+    /// Ignores `reapplyCooldown`: it reports the current state as-is.
+    public func problems(configs: [TargetConfig]) -> [String] {
+        let onlineIDs = Set(DisplayEnumerator.onlineDisplays().map(\.id))
+        var problems: [String] = []
+        for config in configs {
+            guard let physical = DisplayEnumerator.find(matcher: config.matcher) else {
+                continue  // not connected — nothing to apply
+            }
+            let name = config.displayName
+            guard let session = sessions.first(where: { $0.config.matcher == config.matcher }) else {
+                problems.append("\(name): no session")
+                continue
+            }
+            if !onlineIDs.contains(session.handle.displayID) {
+                problems.append("\(name): virtual display \(session.handle.displayID) not online")
+                continue
+            }
+            switch session.mode {
+            case .mirror:
+                if physical.mirrorsDisplayID != session.handle.displayID {
+                    problems.append(
+                        "\(name): physical \(physical.id) mirrors \(physical.mirrorsDisplayID), expected \(session.handle.displayID)"
+                    )
+                } else if config.mode == .stream, StreamController.hasScreenCapturePermission() {
+                    problems.append("\(name): pending upgrade from mirror to stream")
+                }
+            case .stream:
+                if session.stream?.isHealthy != true {
+                    problems.append("\(name): stream not healthy")
+                }
+            }
+        }
+        return problems
+    }
+
     /// Idempotent, never throws. Applies each target that isn't already up.
     ///
     /// On failure it does NOT immediately retry: right after wake, creating a

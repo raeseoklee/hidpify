@@ -92,7 +92,7 @@ HiDPI의 원리: macOS가 UI를 논리 해상도의 **2배 크기 프레임버�
 주목할 세부 사항:
 
 - **serialNum을 저장·재사용**: 같은 신원으로 재생성해야 macOS가 디스플레이 배치·해상도 설정을 기억한다 (FR-6).
-- **잠자기 대응**: 잠자기 시 가상 디스플레이를 유지하면 깨어나기 실패/화면 배치 꼬임이 발생할 수 있어, sleep 알림에서 분리하고 wake에서 동일 신원으로 재연결하는 전략을 쓴다 (§4.6).
+- **잠자기 대응**: 잠자기 동안 가상 디스플레이를 유지한다. 깨어나면 디스플레이 구성이 잠잠해질 때까지 기다린 뒤 세션을 확인하고, 깨졌을 때만 새 프로세스로 다시 만든다 (§4.6, R2).
 - **가상 여부 판별**: `CoreDisplay_DisplayCreateInfoDictionary(displayID)`의 `kCGDisplayIsVirtualDevice` 키로 판단 가능. 디스플레이 이름도 이 딕셔너리의 `DisplayProductName`에서 읽을 수 있다(본 도구는 자체 발급 vendorID로 판별한다, §4.3).
 - introspection 과정에서 모드 강제 변경용 CGS private 함수(`CGSGetNumberOfDisplayModes`, `CGSConfigureDisplayMode` 등)도 함께 확인됐다 — 시스템 설정에 안 보이는 모드를 직접 지정할 때 쓸 수 있으나, 본 도구는 공개 API(`CGConfigureDisplayWithDisplayMode`)만으로 충분해 사용하지 않는다.
 
@@ -239,11 +239,13 @@ HiDPI 모드 판별: `CGDisplayModeGetWidth(mode) < CGDisplayModeGetPixelWidth(m
 | 이벤트 | 소스 | 동작 |
 |---|---|---|
 | 디스플레이 재구성 | `CGDisplayRegisterReconfigurationCallback` | 대상 물리 디스플레이 등장 → 세션 재적용 / 소멸 → 가상 정리 |
-| 잠자기 진입 | `NSWorkspace.screensDidSleepNotification` | 가상 디스플레이 분리 (잠자기 중 유지 시 발생하는 깨어나기 실패·배치 꼬임 회피) |
-| 깨어남 | `NSWorkspace.screensDidWakeNotification` | 동일 serialNum으로 재생성 → 미러링·모드 재적용 |
+| 잠자기 진입 | `NSWorkspace.screensDidSleepNotification` | 아무것도 하지 않음 — 세션 유지 (분리하면 막 잠든 패널이 다시 켜짐, v0.1.9) |
+| 깨어남 | `NSWorkspace.screensDidWakeNotification` | 재구성 콜백이 4초 동안 오지 않을 때까지(깨어난 뒤 최대 15초) 기다린 다음, 가상 디스플레이가 `CGGetOnlineDisplayList`에 있고 물리 디스플레이가 그것을 미러링하는지(스트림이면 정상인지) 확인. 모두 정상이면 아무것도 하지 않음. 하나라도 깨졌으면 종료해서 launchd가 새 프로세스를 띄우게 함(R2). (v0.1.10) |
 | SIGTERM | signal handler | 가상 정리 후 종료 (미러링 해제 → 물리 원복) |
 
 재적용은 멱등(idempotent)으로 설계한다: 현재 상태를 읽고 목표 상태와 다를 때만 변경. 재구성 콜백은 자기 자신이 유발한 변경에도 호출되므로 디바운스(예: 1초) + "적용 중" 플래그로 루프를 차단한다.
+
+**깨어남 처리 (v0.1.10).** v0.1.8은 깨어날 때마다 데몬을 무조건 재시작했다(R2). 재시작할 때마다 가상 디스플레이와 미러링이 지워졌다가 다시 생겨 시스템 전체의 디스플레이 구성이 두 번 바뀌는데, 이것이 DisplayLink가 깨어나면서 모니터를 다시 붙이는 시점과 겹쳐 DisplayLink가 모니터를 놓쳤다(관찰: 깨어날 때마다 DisplayLink 모니터 두 대가 사라지고 DisplayLink Manager를 다시 실행해야 돌아옴. hidpify가 재시작하지 않은 TeamViewer 깨어남 때는 그대로 살아 있었음). 그래서 지금은 (1) 재적용을 멈추고 디스플레이 구성이 잠잠해질 때까지(재구성 콜백 4초 없음, 깨어난 뒤 최대 15초) 기다린 다음 (2) 읽기 전용 상태 확인(`SessionController.problems`)을 해서 실제로 다시 만들 것이 있을 때만 재시작한다. 프로세스는 깨어남을 거쳤다는 것을 기억한다. 그 뒤로는 가상 디스플레이를 새로 만들어야 하는 재적용(예: 대상 모니터 재연결)이 오면 프로세스 안에서 시도하지 않고 종료해서 새 프로세스에 맡긴다. 그래서 v0.1.8에서 고친 오래된 연결 문제는 그대로 막힌다.
 
 ### 4.7 CLI 인터페이스
 
@@ -280,7 +282,7 @@ hidpify install-agent / uninstall-agent
 | # | 리스크 | 가능성 | 완화 |
 |---|---|---|---|
 | R1 | private API(`CGVirtualDisplay*`)가 향후 macOS에서 변경·제거 | 중 | 런타임 존재 검사(NFR-4). 이 API는 Sidecar/AirPlay가 내부적으로 쓰는 인프라라 급격한 제거 가능성은 낮음. 제거되면 `Scripts/dump-private-api.swift`로 신규 시그니처를 재덤프해 추종 |
-| R2 | 미러링 조합에서 커서 잔상/색 깜빡임/절전 문제 (알려진 트레이드오프) | 중 | sleep 시 분리·wake 시 재생성 전략(§4.6). 문제 지속 시 임시 가상 디스플레이를 짧게 생성했다 해제하는 워크어라운드 추가 검토 |
+| R2 | 절전을 거친 오래 떠 있던 데몬은 WindowServer/그래픽 연결이 낡아, 그 뒤에 만든 가상 디스플레이가 `CGGetOnlineDisplayList`에 등록되지 않아 HiDPI가 돌아오지 않음 | **(확인됨, v0.1.8 수정, v0.1.10 보완)** | 깨어남을 거친 프로세스는 가상 디스플레이를 직접 만들지 않는다. 다시 만들 것이 있으면 종료하고 launchd(KeepAlive)가 새 연결로 다시 띄운다(새 프로세스는 항상 성공). v0.1.10부터는 디스플레이 구성이 잠잠해진 뒤 상태 확인에서 깨진 세션이 있을 때만 재시작한다 — 무조건 재시작은 디스플레이 구성을 흔들어 DisplayLink 모니터를 끊었다(§4.6). 잠자기 때는 분리하지 않는다 — 막 잠든 패널을 다시 깨우기 때문(v0.1.9) |
 | R3 | 회전된 물리 디스플레이로의 미러링 매핑이 기대와 다름 | 중 | M1 프로토타입에서 최우선 검증. 실패 시 대안: 가상을 주 방향(1440×900)으로 만들고 물리 회전을 0으로 되돌린 뒤 가상 쪽 배치로 해결 |
 | R4 | 미러 세트 구성 시 macOS가 배치/주 디스플레이 설정을 흔듦 | 중 | serialNum 고정(FR-6)으로 시스템이 설정을 기억하게 함. `.permanently` 스코프 사용 |
 | R5 | 가상 디스플레이 합성으로 GPU 부하 증가 | 낮 | 1800×2880 1장 수준은 M4 Pro에서 무시 가능. 측정만 해둠 |
